@@ -26,6 +26,10 @@ Four tabs, plus pages pushed from them:
 - **Spending by category** (`view-category.html`).
 - **Import bank emails** (`import.html`) – connect Gmail, pick months, review and
   edit what was found, import the ones you select.
+- **BCA notifications** (`notifications.html`, Android) – once notification
+  access is on, payments from myBCA / BCA mobile notifications (QRIS,
+  transfers, money in) wait here for review, or are added automatically when
+  the app opens.
 - **Account** (`account.html`) – display name, CSV export, budget alerts
   (Android), sign out.
 - **Sign in** (`login.html`).
@@ -41,6 +45,7 @@ Light and dark themes follow the device setting.
 - [x] Budgets per category group, with limits that can change month to month
 - [x] Rule-based auto-categorisation from merchant keywords
 - [x] Gmail import of BCA transaction emails, deduplicated by reference number
+- [x] Payments read from BCA app notifications on Android (review or automatic)
 - [x] Manual transaction entry
 - [x] Budget-overrun notifications (Android local notifications)
 - [x] CSV export
@@ -96,6 +101,7 @@ Light and dark themes follow the device setting.
 ├── js/
 │   ├── app.js          # Shared runtime: Supabase, data, chrome, toasts/sheets/dialogs
 │   ├── format.js       # Money, date and bank-string formatting (TM.*)
+│   ├── bca-notif.js    # Reads a BCA app notification into a transaction (TMNotif)
 │   └── <page>.js       # One script per page (home.js, activity.js, …)
 ├── src/app.css         # Tailwind input + shared component classes
 ├── css/
@@ -165,7 +171,7 @@ to apply migrations and deploy functions to your project.
 ### Tests
 
 ```bash
-npm test            # parser unit tests + connector unit tests + RLS guard
+npm test            # email + notification parser tests, connector tests, RLS guard
 npm run check:rls   # RLS guard on its own (hits the live project)
 ```
 

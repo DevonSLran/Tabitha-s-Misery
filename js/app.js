@@ -22,7 +22,7 @@ const dbClient = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 const IMPORT_FN_URL = `${SUPABASE_URL}/functions/v1/import-bca-emails`;
 
 // Keep in step with versionName in android/app/build.gradle.
-const APP_VERSION = '1.3';
+const APP_VERSION = '1.4';
 
 const UNCATEGORIZED = 'Uncategorized';
 // budgets.end_month is NOT NULL; this sentinel means "no end".
@@ -333,6 +333,31 @@ async function setSecureItem(key, value) {
     try { localStorage.setItem(key, value); } catch (_) { /* private mode */ }
 }
 
+// --- IMPORT FUNCTION ---
+/** POST to the import-bca-emails function as the signed-in user. */
+async function callImportFunction(body) {
+    // Send the signed-in user's access token so the function stamps the right owner.
+    const { data: { session } } = await dbClient.auth.getSession();
+    const token = (session && session.access_token) || SUPABASE_ANON_KEY;
+    const res = await fetch(IMPORT_FN_URL, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`,
+            'apikey': SUPABASE_ANON_KEY,
+        },
+        body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+        const err = new Error(data.error || `Request failed (${res.status})`);
+        err.status = res.status;
+        throw err;
+    }
+    return data;
+}
+
+
 // --- BUDGET ALERTS (Android local notifications) ---
 const NOTIF_KEY = 'precision-notifications'; // kept from v1 so the setting survives
 const notificationsOn = () => { try { return localStorage.getItem(NOTIF_KEY) === 'on'; } catch (_) { return false; } };
@@ -366,6 +391,130 @@ async function checkSpendingAlerts() {
         })) });
         localStorage.setItem(key, JSON.stringify(notified.concat(toFire.map(g => g.key))));
     } catch (e) { console.error('Notify error:', e); }
+}
+
+// --- BCA NOTIFICATIONS (Android) ---
+// BcaNotificationListener (android/) keeps BCA app notifications that name an
+// amount in a queue on the phone. The app reads the queue when it opens,
+// parses with js/bca-notif.js (loaded on demand) and saves through the import
+// function, so each notification's ref ("NOTIF-<id>") is deduped like an email's.
+const bcaNotifications = () => (isNative() && Capacitor.Plugins && Capacitor.Plugins.BcaNotifications) || null;
+const NOTIF_REF = 'NOTIF-';
+const NOTIF_AUTO_KEY = 'tm.notifAuto';
+const notifAutoOn = () => { try { return localStorage.getItem(NOTIF_AUTO_KEY) === 'on'; } catch (_) { return false; } };
+function setNotifAutoOn(on) { try { localStorage.setItem(NOTIF_AUTO_KEY, on ? 'on' : 'off'); } catch (_) { /* ignore */ } }
+
+let notifParser = null;
+function loadNotifParser() {
+    if (window.TMNotif) return Promise.resolve(window.TMNotif);
+    notifParser = notifParser || new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = 'js/bca-notif.js';
+        s.onload = () => resolve(window.TMNotif);
+        s.onerror = () => { notifParser = null; reject(new Error("Couldn't load the notification reader")); };
+        document.head.appendChild(s);
+    });
+    return notifParser;
+}
+
+/** select … where col in (values), in chunks so the URL stays short. */
+async function selectIn(table, columns, col, values) {
+    const out = [];
+    for (let i = 0; i < values.length; i += 40) {
+        const { data, error } = await dbClient.from(table).select(columns).in(col, values.slice(i, i + 40));
+        if (error) throw error;
+        out.push(...(data || []));
+    }
+    return out;
+}
+
+/**
+ * Flags readable items that look like something already saved (same day,
+ * amount and direction: the email import, or myBCA and BCA mobile both
+ * notifying) with r.dupOf = { description } or { batch: true }. Each saved row
+ * explains one item at most, so two identical coffees aren't both flagged.
+ */
+async function markLikelyDuplicates(items) {
+    const ok = items.filter(r => r.ok);
+    const dates = [...new Set(ok.map(r => r.date))];
+    if (!dates.length) return;
+    const rows = await selectIn('int_bca_categorized', 'transaction_date, amount, transaction_type, description', 'transaction_date', dates);
+    const keyOf = (date, amount, type) => `${date}|${Math.round(Number(amount))}|${type}`;
+    const saved = new Map();
+    rows.forEach(t => { const k = keyOf(t.transaction_date, t.amount, t.transaction_type); (saved.get(k) || saved.set(k, []).get(k)).push(t); });
+    const inBatch = new Set();
+    // Oldest first, so the first of a pair is the one kept.
+    [...ok].sort((a, b) => a.postedAt - b.postedAt).forEach(r => {
+        const k = keyOf(r.date, r.amount, r.type);
+        const match = (saved.get(k) || []).shift();
+        if (match) r.dupOf = { description: match.description };
+        else if (inBatch.has(k)) r.dupOf = { batch: true };
+        inBatch.add(k);
+    });
+}
+
+/**
+ * The queue, parsed, newest first: [{ id, ok, reason?, ref, date, amount, type, description, raw, dupOf? }].
+ * Notifications already saved (or deleted after saving) are taken off the queue here.
+ */
+async function readCapturedNotifications() {
+    const plugin = bcaNotifications();
+    if (!plugin) return [];
+    const [{ items: queued = [] }, parser] = await Promise.all([plugin.list(), loadNotifParser()]);
+    if (!queued.length) return [];
+    let items = queued.map(n => ({ id: n.id, postedAt: Number(n.postedAt) || 0, ...parser.parse(n) }));
+    const known = new Set((await selectIn('bca_transactions', 'ref_no', 'ref_no', items.map(r => r.ref))).map(r => r.ref_no));
+    const finished = items.filter(r => known.has(r.ref) || r.reason === 'secret');
+    if (finished.length) await plugin.remove({ ids: finished.map(r => r.id) });
+    items = items.filter(r => !finished.includes(r));
+    await markLikelyDuplicates(items);
+    return items.sort((a, b) => b.postedAt - a.postedAt);
+}
+
+/** Saves readable items and takes them off the queue. -> the import function's { imported, skipped, invalid } */
+async function importCapturedNotifications(items) {
+    const data = await callImportFunction({ action: 'import', transactions: items.map(r => ({ ref: r.ref, date: r.date, description: r.description, amount: r.amount, type: r.type })) });
+    await dismissCapturedNotifications(items);
+    return data;
+}
+
+async function dismissCapturedNotifications(items) {
+    const plugin = bcaNotifications();
+    if (plugin && items.length) await plugin.remove({ ids: items.map(r => r.id) });
+}
+
+/**
+ * On tab pages: anything new in the queue? With "Add automatically" on, save
+ * what reads cleanly and isn't a likely duplicate; otherwise offer the review page.
+ */
+async function checkCapturedNotifications() {
+    const plugin = bcaNotifications();
+    if (!plugin || /notifications\.html$/.test(location.pathname)) return;
+    const { pending } = await plugin.status();
+    if (!pending) return;
+    const items = await readCapturedNotifications();
+    if (!items.length) return;
+    const review = () => { location.href = 'notifications.html'; };
+    if (notifAutoOn()) {
+        const ready = items.filter(r => r.ok && !r.dupOf);
+        const left = items.length - ready.length;
+        if (ready.length) {
+            await importCapturedNotifications(ready);
+            await loadTransactions();
+            window.dispatchEvent(new Event('tm:data'));
+            updateRulesBadge();
+            checkSpendingAlerts().catch(() => {});
+        }
+        const msg = ready.length
+            ? `Added ${TM.plural(ready.length, 'transaction')} from BCA notifications${left ? `. ${left} to check` : ''}`
+            : `${TM.plural(left, 'BCA notification')} to check`;
+        ui.toast(msg, { icon: 'notifications', ...(left ? { action: 'Review', onAction: review } : {}) });
+        return;
+    }
+    // Review mode: mention it when something new arrives, not on every page.
+    const newest = items[0].id;
+    try { if (sessionStorage.getItem('tm.notifToasted') === newest) return; sessionStorage.setItem('tm.notifToasted', newest); } catch (_) { /* ignore */ }
+    ui.toast(`${TM.plural(items.length, 'new BCA notification')} to review`, { icon: 'notifications', action: 'Review', onAction: review });
 }
 
 // --- SHARED MONTH ---
@@ -633,13 +782,19 @@ function clearBusy(btn) {
     btn.style.minWidth = '';
 }
 
-/** Live "1.250.000" formatting for amount inputs; caret stays at the end. */
+/** Reformats an amount input as "1.250.000" (caret at the end) and returns its value. */
+function formatAmountInput(input) {
+    const digits = input.value.replace(/\D/g, '').replace(/^0+(?=\d)/, '').slice(0, 15);
+    input.value = digits ? dots(digits) : '';
+    try { input.setSelectionRange(input.value.length, input.value.length); } catch (_) { /* not focusable */ }
+    return parseAmount(input.value);
+}
+
+/** Live "1.250.000" formatting for amount inputs. */
 function bindAmountInput(input, onChange) {
     input.addEventListener('input', () => {
-        const digits = input.value.replace(/\D/g, '').replace(/^0+(?=\d)/, '').slice(0, 15);
-        input.value = digits ? dots(digits) : '';
-        try { input.setSelectionRange(input.value.length, input.value.length); } catch (_) { /* not focusable */ }
-        if (onChange) onChange(parseAmount(input.value));
+        const v = formatAmountInput(input);
+        if (onChange) onChange(v);
     });
 }
 
@@ -648,6 +803,92 @@ function openPicker(input) {
     try { if (typeof input.showPicker === 'function') { input.showPicker(); return; } } catch (_) { /* fall through */ }
     input.focus();
     input.click();
+}
+
+// --- REVIEW CARDS (email import and BCA notifications) ---
+// r: { description, date, amount, type, on, open, alreadyImported, note?, raw?, rawLabel? }
+
+function reviewMetaHTML(r) {
+    if (r.alreadyImported) return `<span class="text-label">${esc(TM.dateShort(r.date))} · already imported</span>`;
+    if (r.type === 'CR') return `<span class="text-label text-muted">${esc(TM.dateShort(r.date))} · income</span>`;
+    const rule = ruleFor(r.description);
+    return rule
+        ? `<span class="text-label text-muted">${esc(TM.dateShort(r.date))} · → ${esc(rule.category)} (rule ${esc(rule.keyword)})</span>`
+        : `<span class="text-label text-accent-text">${esc(TM.dateShort(r.date))} · no rule matches</span>`;
+}
+
+function reviewCardHTML(r, i) {
+    const title = TM.splitDescription(r.description).title || 'Untitled';
+    const amount = `<span class="tx-amount ${r.type === 'CR' ? 'text-positive' : ''}">${esc(TM.rpSigned(r.amount, r.type))}</span>`;
+    if (r.alreadyImported) {
+        return `<article class="bg-sunken border border-dashed border-line-strong rounded-m p-3.5 flex gap-3 items-start text-muted">
+            <span class="inline-flex items-center justify-center w-6 h-6 rounded-xs bg-line shrink-0 mt-0.5">${icon('lock', 'text-[16px]')}</span>
+            <span class="flex-1 min-w-0 flex flex-col gap-0.5"><span class="text-title font-semibold">${esc(title)}</span>${reviewMetaHTML(r)}</span>
+            ${amount.replace('text-positive', '')}
+        </article>`;
+    }
+    return `<article class="bg-surface rounded-m p-3.5 flex flex-col gap-3 ${r.open ? 'border-[1.5px] border-ink' : 'border border-line'}">
+        <div class="flex gap-3 items-start">
+            <button type="button" role="checkbox" aria-checked="${r.on}" class="mt-0.5" data-toggle="${i}" aria-label="Include ${esc(title)}"><span class="check">${icon('check')}</span></button>
+            <span class="flex-1 min-w-0 flex flex-col gap-0.5 items-start">
+                <span class="text-title font-semibold">${esc(title)}</span>
+                ${reviewMetaHTML(r)}
+                ${r.note ? `<span class="flex items-center gap-1 text-label text-warning-text">${icon('warning', 'text-[16px]')}${esc(r.note)}</span>` : ''}
+                ${r.open ? '' : `<button type="button" class="h-8 link text-label" data-edit="${i}" aria-expanded="false">Edit details</button>`}
+            </span>
+            ${amount}
+        </div>
+        ${r.open ? `<div class="flex flex-col gap-2.5 border-t border-sunken pt-3">
+            <div>
+                <label for="r${i}-desc" class="field-label !text-caption !text-text-2">Description</label>
+                <input id="r${i}-desc" class="field !h-12 font-mono !text-label" value="${esc(r.description)}" data-field="description" data-i="${i}">
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+                <div class="min-w-0">
+                    <label for="r${i}-date-btn" class="field-label !text-caption !text-text-2">Date</label>
+                    <div class="relative">
+                        <button type="button" id="r${i}-date-btn" class="field-button !h-12 !px-2.5 !text-[15px]" data-date-pick="${i}"><span class="whitespace-nowrap">${esc(TM.dateLong(r.date))}</span>${icon('calendar_today', 'text-[18px] text-muted')}</button>
+                        <input type="date" class="picker-input" tabindex="-1" aria-hidden="true" value="${esc(r.date)}" data-field="date" data-i="${i}">
+                    </div>
+                </div>
+                <div class="min-w-0">
+                    <label for="r${i}-amount" class="field-label !text-caption !text-text-2">Amount (Rp)</label>
+                    <input id="r${i}-amount" class="field !h-12 !text-[15px] text-right tnum" inputmode="numeric" value="${dots(r.amount)}" data-field="amount" data-i="${i}">
+                </div>
+            </div>
+            <div class="seg seg--s grid-cols-2 !rounded-s" role="radiogroup" aria-label="Type">
+                <button type="button" role="radio" aria-checked="${r.type === 'DB'}" data-type="DB" data-i="${i}">Expense</button>
+                <button type="button" role="radio" aria-checked="${r.type === 'CR'}" data-type="CR" data-i="${i}">Income</button>
+            </div>
+            ${r.raw ? `<div><span class="field-label !text-caption !text-text-2">${esc(r.rawLabel || 'Original text')}</span><p class="m-0 font-mono text-caption text-text-2 whitespace-pre-wrap select-text" style="overflow-wrap:anywhere">${esc(r.raw)}</p></div>` : ''}
+            <button type="button" class="btn-text text-text-2 !h-9 text-body-s" data-edit="${i}" aria-expanded="true">${icon('expand_less', 'text-[18px]')}Done editing</button>
+        </div>` : ''}
+    </article>`;
+}
+
+/** Checkbox, edit fields and type switch of the review cards in host. list() is the array the cards were drawn from. */
+function bindReviewCards(host, list, render) {
+    host.addEventListener('click', (e) => {
+        const tg = e.target.closest('[data-toggle]');
+        if (tg) { const r = list()[tg.dataset.toggle]; r.on = !r.on; render(); return; }
+        const ed = e.target.closest('[data-edit]');
+        if (ed) { const r = list()[ed.dataset.edit]; r.open = !r.open; render(); qs(`#r${ed.dataset.edit}-desc`)?.focus(); return; }
+        const ty = e.target.closest('[data-type][data-i]');
+        if (ty) { list()[ty.dataset.i].type = ty.dataset.type; render(); return; }
+        const dp = e.target.closest('[data-date-pick]');
+        if (dp) openPicker(qs(`[data-field="date"][data-i="${dp.dataset.datePick}"]`, host));
+    });
+    host.addEventListener('change', (e) => {
+        const t = e.target;
+        if (t.dataset.field === 'date' && t.value) { list()[t.dataset.i].date = t.value; render(); }
+    });
+    host.addEventListener('input', (e) => {
+        const t = e.target;
+        if (t.dataset.field === 'description') list()[t.dataset.i].description = t.value;
+        if (t.dataset.field === 'amount') list()[t.dataset.i].amount = formatAmountInput(t);
+    });
+    // Refresh titles and rule previews once the description field is left.
+    host.addEventListener('focusout', (e) => { if (e.target.dataset && e.target.dataset.field === 'description') setTimeout(() => { if (!host.contains(document.activeElement) || !document.activeElement.dataset.field) render(); }, 0); });
 }
 
 // One-shot message carried across a page navigation (e.g. "Added" after a save).
@@ -715,7 +956,7 @@ function openTransactionSheet(txn, { onChange } = {}) {
         onOpen(sheet) {
             dbClient.from('bca_transactions').select('ref_no').eq('id', txn.id).maybeSingle().then(({ data }) => {
                 const el = qs('[data-source]', sheet);
-                if (el) el.textContent = data && data.ref_no ? 'Imported from BCA email' : 'Added by hand';
+                if (el) el.textContent = !data || !data.ref_no ? 'Added by hand' : data.ref_no.startsWith(NOTIF_REF) ? 'From a BCA notification' : 'Imported from BCA email';
             }, () => { const el = qs('[data-source]', sheet); if (el) el.textContent = '—'; });
 
             sheet.addEventListener('click', async (e) => {
@@ -990,5 +1231,6 @@ const App = {
             else ui.toast(flash.message, { icon: flash.icon });
         }
         if (store.txns.length) checkSpendingAlerts().catch(() => {});
+        if (tab) checkCapturedNotifications().catch((e) => console.warn('BCA notifications:', e));
     },
 };

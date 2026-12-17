@@ -32,28 +32,6 @@ function rangePresets() {
     ];
 }
 
-async function callImportFn(body) {
-    // Send the signed-in user's access token so the function stamps the right owner.
-    const { data: { session } } = await dbClient.auth.getSession();
-    const token = (session && session.access_token) || SUPABASE_ANON_KEY;
-    const res = await fetch(IMPORT_FN_URL, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${token}`,
-            'apikey': SUPABASE_ANON_KEY,
-        },
-        body: JSON.stringify(body),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-        const err = new Error(data.error || `Request failed (${res.status})`);
-        err.status = res.status;
-        throw err;
-    }
-    return data;
-}
-
 function renderSteps() {
     const idx = { connect: 0, scan: 1, review: 2, done: 3 }[imp.step];
     qs('#steps').innerHTML = ['Connect', 'Scan', 'Review'].map((label, i) => {
@@ -169,62 +147,6 @@ function scanHTML() {
         </div>`;
 }
 
-function resultMeta(r) {
-    if (r.alreadyImported) return `<span class="text-label">${esc(TM.dateShort(r.date))} · already imported</span>`;
-    if (r.type === 'CR') return `<span class="text-label text-muted">${esc(TM.dateShort(r.date))} · income</span>`;
-    const rule = ruleFor(r.description);
-    return rule
-        ? `<span class="text-label text-muted">${esc(TM.dateShort(r.date))} · → ${esc(rule.category)} (rule ${esc(rule.keyword)})</span>`
-        : `<span class="text-label text-accent-text">${esc(TM.dateShort(r.date))} · no rule matches</span>`;
-}
-
-function resultCardHTML(r, i) {
-    const title = TM.splitDescription(r.description).title || 'Untitled';
-    const amount = `<span class="tx-amount ${r.type === 'CR' ? 'text-positive' : ''}">${esc(TM.rpSigned(r.amount, r.type))}</span>`;
-    if (r.alreadyImported) {
-        return `<article class="bg-sunken border border-dashed border-line-strong rounded-m p-3.5 flex gap-3 items-start text-muted">
-            <span class="inline-flex items-center justify-center w-6 h-6 rounded-xs bg-line shrink-0 mt-0.5">${icon('lock', 'text-[16px]')}</span>
-            <span class="flex-1 min-w-0 flex flex-col gap-0.5"><span class="text-title font-semibold">${esc(title)}</span>${resultMeta(r)}</span>
-            ${amount.replace('text-positive', '')}
-        </article>`;
-    }
-    return `<article class="bg-surface rounded-m p-3.5 flex flex-col gap-3 ${r.open ? 'border-[1.5px] border-ink' : 'border border-line'}">
-        <div class="flex gap-3 items-start">
-            <button type="button" role="checkbox" aria-checked="${r.on}" class="mt-0.5" data-toggle="${i}" aria-label="Include ${esc(title)}"><span class="check">${icon('check')}</span></button>
-            <span class="flex-1 min-w-0 flex flex-col gap-0.5 items-start">
-                <span class="text-title font-semibold">${esc(title)}</span>
-                ${resultMeta(r)}
-                ${r.open ? '' : `<button type="button" class="h-8 link text-label" data-edit="${i}" aria-expanded="false">Edit details</button>`}
-            </span>
-            ${amount}
-        </div>
-        ${r.open ? `<div class="flex flex-col gap-2.5 border-t border-sunken pt-3">
-            <div>
-                <label for="r${i}-desc" class="field-label !text-caption !text-text-2">Description</label>
-                <input id="r${i}-desc" class="field !h-12 font-mono !text-label" value="${esc(r.description)}" data-field="description" data-i="${i}">
-            </div>
-            <div class="grid grid-cols-2 gap-2.5">
-                <div class="min-w-0">
-                    <label for="r${i}-date-btn" class="field-label !text-caption !text-text-2">Date</label>
-                    <div class="relative">
-                        <button type="button" id="r${i}-date-btn" class="field-button !h-12 !px-2.5 !text-[15px]" data-date-pick="${i}"><span class="whitespace-nowrap">${esc(TM.dateLong(r.date))}</span>${icon('calendar_today', 'text-[18px] text-muted')}</button>
-                        <input type="date" class="picker-input" tabindex="-1" aria-hidden="true" value="${esc(r.date)}" data-field="date" data-i="${i}">
-                    </div>
-                </div>
-                <div class="min-w-0">
-                    <label for="r${i}-amount" class="field-label !text-caption !text-text-2">Amount (Rp)</label>
-                    <input id="r${i}-amount" class="field !h-12 !text-[15px] text-right tnum" inputmode="numeric" value="${dots(r.amount)}" data-field="amount" data-i="${i}">
-                </div>
-            </div>
-            <div class="seg seg--s grid-cols-2 !rounded-s" role="radiogroup" aria-label="Type">
-                <button type="button" role="radio" aria-checked="${r.type === 'DB'}" data-type="DB" data-i="${i}">Expense</button>
-                <button type="button" role="radio" aria-checked="${r.type === 'CR'}" data-type="CR" data-i="${i}">Income</button>
-            </div>
-            <button type="button" class="btn-text text-text-2 !h-9 text-body-s" data-edit="${i}" aria-expanded="true">${icon('expand_less', 'text-[18px]')}Done editing</button>
-        </div>` : ''}
-    </article>`;
-}
-
 function reviewHTML() {
     const fresh = imp.results.filter(r => !r.alreadyImported);
     const dup = imp.results.length - fresh.length;
@@ -251,7 +173,7 @@ function reviewHTML() {
             <button type="button" class="link text-body-s h-10" data-all>${chosen ? 'Deselect all' : 'Select all'}</button>
         </div>` : ''}
         ${imp.error && imp.error.kind === 'import' ? bannerHTML('error', navigator.onLine === false ? 'wifi_off' : 'error', 'Import failed', 'Nothing was saved. Your selection is kept, so you can try again.', '') : ''}
-        ${imp.results.map(resultCardHTML).join('')}
+        ${imp.results.map(reviewCardHTML).join('')}
         ${fresh.length ? `<button type="button" class="btn btn-primary btn-lg mt-1" data-import ${chosen ? '' : 'disabled'}>${icon('download', 'text-[20px]')}${chosen ? `Import ${chosen} selected` : 'Import 0 selected'}</button>` : ''}`;
 }
 
@@ -277,7 +199,6 @@ function render() {
     const host = qs('#import-content');
     host.innerHTML = imp.step === 'connect' ? connectHTML() : imp.step === 'scan' ? scanHTML() : imp.step === 'review' ? reviewHTML() : doneHTML();
     if (imp.step === 'connect') bindConnect();
-    qsa('[data-field="amount"]', host).forEach(input => bindAmountInput(input, (v) => { imp.results[input.dataset.i].amount = v; }));
 }
 
 function bindConnect() {
@@ -333,7 +254,7 @@ async function scan() {
     setBusy(btn, 'Scanning…');
     try {
         // The function searches whole months; keep only the days picked.
-        const data = await callImportFn({ action: 'scan', from: imp.from.slice(0, 7), to: imp.to.slice(0, 7), gmailUser: user, gmailPassword: pass });
+        const data = await callImportFunction({ action: 'scan', from: imp.from.slice(0, 7), to: imp.to.slice(0, 7), gmailUser: user, gmailPassword: pass });
         imp.results = (data.transactions || []).filter(t => t.date >= imp.from && t.date <= imp.to).map(t => ({ ...t, amount: Number(t.amount) || 0, on: !t.alreadyImported, open: false }));
         imp.step = 'review';
     } catch (e) {
@@ -352,7 +273,7 @@ async function importSelected(btn) {
     setBusy(btn, 'Importing…');
     imp.error = null;
     try {
-        const data = await callImportFn({ action: 'import', transactions: chosen.map(r => ({ ref: r.ref, date: r.date, description: r.description, amount: r.amount, type: r.type })) });
+        const data = await callImportFunction({ action: 'import', transactions: chosen.map(r => ({ ref: r.ref, date: r.date, description: r.description, amount: r.amount, type: r.type })) });
         const expenses = chosen.filter(r => r.type !== 'CR');
         const ruled = expenses.filter(r => ruleFor(r.description)).length;
         imp.done = {
@@ -386,6 +307,7 @@ App.start({
         render();
 
         const host = qs('#import-content');
+        bindReviewCards(host, () => imp.results, render);
         host.addEventListener('click', (e) => {
             const go = e.target.closest('[data-go]');
             if (go) { imp.step = go.dataset.go; imp.error = null; render(); return; }
@@ -394,14 +316,6 @@ App.start({
             const pr = e.target.closest('[data-preset]');
             if (pr) { const p = rangePresets().find(x => x.key === pr.dataset.preset); imp.from = p.from; imp.to = p.to; imp.error = null; render(); qs(`[data-preset="${p.key}"]`)?.focus(); return; }
             if (e.target.closest('[data-scan]')) { scan(); return; }
-            const tg = e.target.closest('[data-toggle]');
-            if (tg) { const r = imp.results[tg.dataset.toggle]; r.on = !r.on; render(); return; }
-            const ed = e.target.closest('[data-edit]');
-            if (ed) { const r = imp.results[ed.dataset.edit]; r.open = !r.open; render(); qs(`#r${ed.dataset.edit}-desc`)?.focus(); return; }
-            const ty = e.target.closest('[data-type]');
-            if (ty) { imp.results[ty.dataset.i].type = ty.dataset.type; render(); return; }
-            const dp = e.target.closest('[data-date-pick]');
-            if (dp) { openPicker(qs(`[data-field="date"][data-i="${dp.dataset.datePick}"]`)); return; }
             if (e.target.closest('[data-all]')) {
                 const fresh = imp.results.filter(r => !r.alreadyImported);
                 const target = !fresh.some(r => r.on);
@@ -418,13 +332,6 @@ App.start({
             const t = e.target;
             if (t.id === 'import-from' && t.value) { imp.from = t.value; imp.error = null; render(); }
             if (t.id === 'import-to' && t.value) { imp.to = t.value; imp.error = null; render(); }
-            if (t.dataset.field === 'date' && t.value) { imp.results[t.dataset.i].date = t.value; render(); }
         });
-        host.addEventListener('input', (e) => {
-            const t = e.target;
-            if (t.dataset.field === 'description') imp.results[t.dataset.i].description = t.value;
-        });
-        // Refresh titles and rule previews once the description field is left.
-        host.addEventListener('focusout', (e) => { if (e.target.dataset && e.target.dataset.field === 'description') setTimeout(() => { if (!host.contains(document.activeElement) || !document.activeElement.dataset.field) render(); }, 0); });
     },
 });

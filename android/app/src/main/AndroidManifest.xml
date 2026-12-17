@@ -26,6 +26,18 @@
 
         </activity>
 
+        <!-- Reads BCA transaction notifications once the user grants notification
+             access in Android settings. Only the system can bind to it. -->
+        <service
+            android:name=".BcaNotificationListener"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

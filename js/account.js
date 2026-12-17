@@ -188,6 +188,15 @@ App.start({
         const exportBtn = qs('#export-btn');
         exportBtn.addEventListener('click', () => exportCsv(exportBtn));
 
+        // Reading BCA notifications is Android-only too.
+        const bcaPlugin = bcaNotifications();
+        if (bcaPlugin) {
+            qs('#bca-notif-row').hidden = false;
+            bcaPlugin.status().then(({ enabled, pending }) => {
+                qs('#bca-notif-status').textContent = !enabled ? 'Off. Tap to turn on' : pending ? `On · ${TM.plural(pending, 'notification')} waiting` : `On · ${notifAutoOn() ? 'adding automatically' : 'you review each one'}`;
+            }).catch(() => { qs('#bca-notif-status').textContent = 'Needs the latest app version'; });
+        }
+
         // Budget alerts are Android-only (local notifications).
         if (isNative() && localNotifications()) {
             qs('#notif-section').hidden = false;

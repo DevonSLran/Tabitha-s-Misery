@@ -10,7 +10,7 @@ README.md for features, release steps and signing. The design spec lives in
 ```bash
 npm run build:css    # src/app.css → css/app.css (Tailwind CLI). Commit the output.
 npm run watch:css    # same, on every change
-npm test             # parser + connector core tests + RLS guard (hits the live project)
+npm test             # email + notification parsers, connector core tests, RLS guard (hits the live project)
 npm run sync:fn      # copy js/format.js into supabase/functions/_shared/tm/ (after changing it)
 npm run check:rls    # RLS guard only: every table/view must return nothing to the anon key
 npm run sync         # build:css, copy pages + css/ js/ fonts/ vendor/ into www/, cap sync android
@@ -58,6 +58,18 @@ GitHub Pages serves `main` from the repo root with **no build step**, so
   `ICON_SET` in `js/app.js`, then re-run the script.
 - **Native-only code** is guarded with `isNative()` (secure storage, local
   notifications, Android back button). Keep a browser fallback.
+- **BCA notifications (Android).** `BcaNotificationListener` (a
+  NotificationListenerService in `android/app/src/main/java/…`) keeps
+  notifications from `com.bca` / `com.bca.mybca.omni.android` that name an
+  amount, never OTPs, in a SharedPreferences queue (`NotificationQueue`). The
+  local plugin `BcaNotifications` (registered in `MainActivity`) exposes
+  `status/list/remove/openSettings/openAppInfo`. The web side reads the queue
+  when a tab page opens (`checkCapturedNotifications` in `js/app.js`), parses
+  with `js/bca-notif.js` (`TMNotif`, loaded on demand) and saves through the
+  import function's `import` action with `ref_no = 'NOTIF-<id>'`, so the
+  `(user_id, ref_no)` dedup applies. Parser changes need a case in
+  `scripts/bca-notif.test.js`. BCA doesn't publish the wording, so samples
+  there come from real notifications.
 - **Claude connectors.** The tools are in `supabase/functions/_shared/tm/`
   (`tools.mjs` + `core.mjs`, no imports, run on Node and Deno). Two servers
   use them:
